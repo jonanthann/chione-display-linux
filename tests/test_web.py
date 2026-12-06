@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -173,6 +174,35 @@ class TestServer(unittest.TestCase):
         self.assertIn("error", json.loads(body))
         self.assertEqual(self.req("/api/settings", {"cycle": 7},
                                   ctype="text/plain")[0], 415)
+
+    def raw(self, request):
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sk:
+            sk.sendall(request)
+            out = b""
+            try:
+                while True:
+                    chunk = sk.recv(4096)
+                    if not chunk:
+                        break
+                    out += chunk
+            except OSError:
+                pass
+        return out
+
+    def test_non_ascii_token_header_gets_403(self):
+        out = self.raw(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                       b"X-Chione-Token: \xe9\r\nConnection: close\r\n\r\n"
+                       % self.port)
+        self.assertTrue(re.match(rb"HTTP/1\.[01] 403", out), out[:60])
+
+    def test_deeply_nested_json_gets_400(self):
+        body = b"[" * 50000
+        out = self.raw(b"POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                       b"X-Chione-Token: tok\r\nContent-Type: application/json"
+                       b"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                       % (self.port, len(body)) + body)
+        self.assertTrue(re.match(rb"HTTP/1\.[01] 400", out), out[:60])
 
     def test_body_cap(self):
         code, _ = self.req("/api/settings", {"x": "a" * (w.MAX_BODY + 1)})

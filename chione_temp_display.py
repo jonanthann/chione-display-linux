@@ -249,12 +249,12 @@ def list_hidraw():
 
 
 def find_hwmon_temp_path(driver_name, temp_file):
-    for hwmon_dir in glob.glob("/sys/class/hwmon/hwmon*"):
+    for hwmon_dir in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         name_path = os.path.join(hwmon_dir, "name")
         try:
             with open(name_path) as f:
                 name = f.read().strip()
-        except OSError:
+        except (OSError, ValueError):
             continue
         if name == driver_name:
             candidate = os.path.join(hwmon_dir, temp_file)
@@ -443,6 +443,10 @@ def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
                               sys.stderr)
                     new = None
                 if new is not None:
+                    # Valid again: report the next settings error anew.
+                    warned.difference_update(
+                        {w for w in warned
+                         if w.startswith("Ignoring settings file")})
                     opts = merge_settings(base, new)
                     refan = (opts["fan_hwmon"], opts["fan_input"]) != (
                         fan_hwmon, fan_input)
@@ -528,7 +532,11 @@ def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
                 return "lost"
             # A successful write re-arms warnings (the "Writing to device"
             # line is kept in the set so reconnects do not repeat it).
-            warned.intersection_update({f"Writing to device: {device_path}"})
+            # Keep settings errors: an unreadable file must not be reported
+            # again on every write.
+            warned.intersection_update(
+                {w for w in warned if w == f"Writing to device: {device_path}"
+                 or w.startswith("Ignoring settings file")})
 
             if debug and resp is not None:
                 for line in format_response(resp, prev_resp):
@@ -680,19 +688,17 @@ def main(argv=None):
         {"mode": args.mode, "fan_hwmon": args.fan_hwmon,
          "fan_input": args.fan_input},
         settings.current if settings else {})
-    fan = None
+    fan = {"path": None, "name": None}
     if eff["mode"] in ("fan", "auto"):
         fan_path, fan_name = resolve_hwmon_fan(eff["fan_hwmon"],
                                                eff["fan_input"])
         if fan_path:
-            fan = {"path": fan_path, "name": fan_name}
+            fan["path"], fan["name"] = fan_path, fan_name
             print(f"Reading fan rpm from: {fan_path} ({fan_name})", flush=True)
         elif eff["mode"] == "fan":
-            fan = {"path": None, "name": None}
             print("No fan sensor found (see --list-hwmon); the display stays "
                   "blank until one appears.", file=sys.stderr, flush=True)
         else:
-            fan = {"path": None, "name": None}
             print("No fan sensor found (see --list-hwmon); showing the CPU "
                   "temperature only.", file=sys.stderr, flush=True)
     perm_warned = False

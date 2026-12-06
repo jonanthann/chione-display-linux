@@ -376,8 +376,12 @@ def validate_settings(data):
     if "cycle" in data:
         if not _is_number(data["cycle"]):
             raise ValueError("cycle must be a number")
-        check_cycle(_SettingsParser, float(data["cycle"]))
-        out["cycle"] = float(data["cycle"])
+        try:
+            cycle = float(data["cycle"])
+        except OverflowError:
+            raise ValueError("cycle is out of range") from None
+        check_cycle(_SettingsParser, cycle)
+        out["cycle"] = cycle
     if "fahrenheit" in data:
         if not isinstance(data["fahrenheit"], bool):
             raise ValueError("fahrenheit must be true or false")
@@ -387,8 +391,11 @@ def validate_settings(data):
         if alarm is not None:
             if not _is_number(alarm):
                 raise ValueError("alarm must be a number or null")
-            check_alarm(_SettingsParser, float(alarm))
-            alarm = float(alarm)
+            try:
+                alarm = float(alarm)
+            except OverflowError:
+                raise ValueError("alarm is out of range") from None
+            check_alarm(_SettingsParser, alarm)
         out["alarm"] = alarm
     for key in ("fan_hwmon", "fan_input"):
         if key in data:

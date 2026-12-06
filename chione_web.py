@@ -86,7 +86,8 @@ def host_allowed(host, port):
 
 
 def token_ok(expected, given):
-    return bool(given) and secrets.compare_digest(expected, given)
+    return bool(given) and secrets.compare_digest(
+        expected.encode(), given.encode("utf-8", "surrogateescape"))
 
 
 # ----------------------------------------------------------------- page
@@ -267,6 +268,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "frame-ancestors 'none'")
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
@@ -339,7 +343,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             return json.loads(self.rfile.read(size) or b"{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             self._error(400, "JSON inválido")
             return None
 

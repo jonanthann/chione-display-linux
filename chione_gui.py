@@ -203,8 +203,14 @@ class Store:
         (no write)."""
         if all(self.state.get(k) == v for k, v in changes.items()):
             return False
-        over = dict(self.overrides)
-        over.update(changes)
+        over = (core.load_settings(self.path) if os.path.exists(self.path)
+                else dict(self.overrides))
+        diff = {k: v for k, v in changes.items() if self.state.get(k) != v}
+        if diff.keys() & {"fan_hwmon", "fan_input"}:
+            # The fan source is one choice: write both halves together.
+            diff.update({k: changes[k] for k in ("fan_hwmon", "fan_input")
+                         if k in changes})
+        over.update(diff)
         core.save_settings(self.path, over)
         self.overrides = over
         self.state = dict(self.state, **changes)

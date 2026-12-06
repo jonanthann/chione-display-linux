@@ -62,6 +62,48 @@ class TestFan(unittest.TestCase):
         self.assertEqual(g.format_rpm(1451), "1451 RPM")
 
 
+class TestStoreRegressions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "settings.json")
+
+    def test_update_keeps_keys_written_by_another_process(self):
+        g.core.save_settings(self.path, {"mode": "cpu"})
+        store = g.Store(self.path, g.initial_state({"mode": "cpu"}, {}),
+                        {"mode": "cpu"})
+        g.core.save_settings(self.path, {"mode": "cpu", "fahrenheit": True})
+        store.update(alarm=80.0)
+        self.assertEqual(g.core.load_settings(self.path),
+                         {"mode": "cpu", "fahrenheit": True, "alarm": 80.0})
+
+    def test_update_does_not_overwrite_invalid_file(self):
+        with open(self.path, "w") as f:
+            f.write('{"mode": "cpu",, }')
+        store = g.Store(self.path, g.initial_state({}, {}), {})
+        with self.assertRaises(ValueError):
+            store.update(fahrenheit=True)
+        with open(self.path) as f:
+            self.assertEqual(f.read(), '{"mode": "cpu",, }')
+
+    def test_unchanged_key_is_not_promoted_to_override(self):
+        state = g.initial_state({}, {"cycle": 8.0})
+        store = g.Store(self.path, state, {})
+        self.assertTrue(store.update(cycle=8.0, alarm=85.0))
+        self.assertEqual(g.core.load_settings(self.path), {"alarm": 85.0})
+
+
+    def test_fan_pair_written_together(self):
+        g.core.save_settings(self.path, {"fan_hwmon": "nct6775",
+                                         "fan_input": "fan1_input"})
+        over = g.core.load_settings(self.path)
+        store = g.Store(self.path, g.initial_state(over, {}), over)
+        g.core.save_settings(self.path, {"fan_hwmon": "amdgpu",
+                                         "fan_input": "fan1_input"})
+        store.update(fan_hwmon="nct6775", fan_input="fan2_input")
+        self.assertEqual(g.core.load_settings(self.path),
+                         {"fan_hwmon": "nct6775", "fan_input": "fan2_input"})
+
 class TestStoreDebounce(unittest.TestCase):
     def test_store_saves_and_keeps_state_on_error(self):
         with tempfile.TemporaryDirectory() as d:
