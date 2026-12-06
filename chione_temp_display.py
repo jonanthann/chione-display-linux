@@ -114,6 +114,7 @@ try:
         RECONNECT_DELAY_SECONDS,
         STALE_AFTER_SECONDS,
         UPDATE_INTERVAL_SECONDS,
+        DisplayLoop,
         DisplayState,
         SettingsWatcher,
         __version__,
@@ -380,6 +381,58 @@ def _read_response(fd, timeout=0.2):
         return None
 
 
+class _LinuxIO:
+    """Device and sensor access for DisplayLoop on Linux."""
+    io_errors = (OSError,)
+
+    def __init__(self, fd, hwmon, temp_file):
+        self.fd, self.hwmon, self.temp_file = fd, hwmon, temp_file
+
+    def read(self, sensor, fan):
+        temp = rpm = None
+        if sensor["path"]:
+            try:
+                temp = read_temp_celsius(sensor["path"])
+            except (OSError, ValueError):
+                # Transient sensor hiccup: reuse the last good reading
+                # rather than crashing. With none yet, show nothing until
+                # stale.
+                pass
+        if fan is not None and fan["path"]:
+            try:
+                rpm = read_fan_rpm(fan["path"])
+            except (OSError, ValueError):
+                pass
+        return temp, rpm
+
+    def resolve(self, kind, source, opts):
+        if kind == "fan":
+            return resolve_hwmon_fan(opts["fan_hwmon"], opts["fan_input"])
+        return resolve_hwmon_temp_path(self.hwmon, self.temp_file)
+
+    def write(self, packet):
+        os.write(self.fd, packet)
+
+    def reply(self):
+        return _read_response(self.fd)
+
+    init_reply = reply
+
+    def sleep(self, seconds):
+        _sleep_interruptible(seconds)
+
+    def stopped(self):
+        return _stop
+
+    def label(self, source):
+        return f"{source['path']} ({source['name']})"
+
+    def stale_text(self, kind, source):
+        what = source["path"] or (
+            "no fan sensor found" if kind == "fan" else "no CPU sensor found")
+        return f"Cannot read {what}; display blanked."
+
+
 def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
         mode="cpu", fahrenheit=False, alarm=None, cycle=5.0, fan=None,
         fan_hwmon=None, fan_input=None, settings=None):
@@ -398,164 +451,29 @@ def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
     """
     if warned is None:
         warned = set()
-    base = {"mode": mode, "cycle": cycle, "fahrenheit": fahrenheit,
-            "alarm": alarm, "fan_hwmon": fan_hwmon, "fan_input": fan_input}
-    if settings is not None:
-        opts = merge_settings(base, settings.current)
-        mode, cycle, fahrenheit, alarm, fan_hwmon, fan_input = (
-            opts[k] for k in base)
+    writing = f"Writing to device: {device_path}"
     fd = os.open(device_path, os.O_RDWR)
     try:
         os.set_blocking(fd, False)
+        loop = DisplayLoop(
+            _LinuxIO(fd, hwmon, temp_file), sensor, fan, interval, debug,
+            warned, {"mode": mode, "cycle": cycle, "fahrenheit": fahrenheit,
+                     "alarm": alarm, "fan_hwmon": fan_hwmon,
+                     "fan_input": fan_input},
+            writing, settings)
     except BaseException:
         os.close(fd)
         raise
-    warn_once(warned, f"Writing to device: {device_path}")
-
-    start = time.monotonic()
-    states = {"cpu": DisplayState(interval, start, "cpu", fahrenheit, alarm),
-              "fan": DisplayState(interval, start, "fan")}
-    prev_resp = None
+    warn_once(warned, writing)
     try:
-        try:
-            # The reply is optional: the display works without the init.
-            do_init(lambda pkt: os.write(fd, pkt), lambda: _read_response(fd),
-                    debug)
-        except OSError as exc:
-            warn_once(warned, f"Device I/O failed ({exc}); will reconnect.")
-            return "lost"
-        while not _stop:
-            if settings is not None:
-                try:
-                    new = settings.poll()
-                except (OSError, ValueError) as exc:
-                    warn_once(warned, f"Ignoring settings file: {exc}",
-                              sys.stderr)
-                    new = None
-                if new is not None:
-                    # Valid again: report the next settings error anew.
-                    warned.difference_update(
-                        {w for w in warned
-                         if w.startswith("Ignoring settings file")})
-                    opts = merge_settings(base, new)
-                    refan = (opts["fan_hwmon"], opts["fan_input"]) != (
-                        fan_hwmon, fan_input)
-                    old_mode = mode
-                    (mode, cycle, fahrenheit, alarm, fan_hwmon,
-                     fan_input) = (opts[k] for k in base)
-                    states["cpu"].fahrenheit = fahrenheit
-                    states["cpu"].alarm = alarm
-                    print("Settings changed: " + " ".join(
-                        f"{k}={opts[k]}" for k in base), flush=True)
-                    if mode in ("fan", "auto") and (
-                            refan or fan is None or old_mode == "cpu"):
-                        if fan is None:
-                            fan = {"path": None, "name": None}
-                        new_path, new_name = resolve_hwmon_fan(fan_hwmon,
-                                                               fan_input)
-                        if new_path != fan["path"]:
-                            fan["path"], fan["name"] = new_path, new_name
-                            states["fan"] = DisplayState(
-                                interval, time.monotonic(), "fan")
-                            if new_path:
-                                print(f"Sensor changed, now reading: "
-                                      f"{new_path} ({new_name})", flush=True)
-                            else:
-                                print("No fan sensor found (see "
-                                      "--list-hwmon).", file=sys.stderr,
-                                      flush=True)
-            if sensor["path"]:
-                try:
-                    states["cpu"].reading(read_temp_celsius(sensor["path"]),
-                                          time.monotonic())
-                except (OSError, ValueError):
-                    # Transient sensor hiccup: reuse the last good reading
-                    # rather than crashing. With none yet, show nothing until
-                    # stale.
-                    pass
-            if fan is not None and fan["path"]:
-                try:
-                    states["fan"].reading(read_fan_rpm(fan["path"]),
-                                          time.monotonic())
-                except (OSError, ValueError):
-                    pass
-
-            # In auto, a dead fan keeps the display on cpu, but it is still
-            # looked for again so it can rejoin the cycle.
-            now = time.monotonic()
-            fan_stale = fan is not None and states["fan"].is_stale(now)
-            if (mode == "auto" and fan_stale
-                    and states["fan"].resolve_due(now)):
-                new_path, new_name = resolve_hwmon_fan(fan_hwmon, fan_input)
-                if new_path and new_path != fan["path"]:
-                    fan["path"], fan["name"] = new_path, new_name
-                    print(f"Sensor changed, now reading: {new_path} "
-                          f"({new_name})", flush=True)
-            current = pick_mode(mode, now, start, cycle,
-                                fan is not None and bool(fan["path"])
-                                and not fan_stale)
-            state = states[current]
-            source = fan if current == "fan" else sensor
-            stale = state.is_stale(time.monotonic())
-            if state.idle(stale):
-                # Never read yet and not stale: leave the display untouched.
-                _sleep_interruptible(interval)
-                continue
-            digits = state.digits(stale)
-            # If the source has been gone for a while (driver unloaded, hwmon
-            # renumbered) the display is blanked rather than frozen, and the
-            # source is looked for again, at most once per reconnect delay.
-            if stale and state.resolve_due(time.monotonic()):
-                if current == "fan":
-                    new_path, new_name = resolve_hwmon_fan(fan_hwmon,
-                                                           fan_input)
-                else:
-                    new_path, new_name = resolve_hwmon_temp_path(hwmon,
-                                                                 temp_file)
-                if new_path and new_path != source["path"]:
-                    source["path"], source["name"] = new_path, new_name
-                    print(f"Sensor changed, now reading: {new_path} "
-                          f"({new_name})", flush=True)
-            try:
-                os.write(fd, state.packet(stale))
-                resp = _read_response(fd)
-            except OSError as exc:
-                warn_once(warned, f"Device I/O failed ({exc}); will reconnect.")
-                return "lost"
-            # A successful write re-arms warnings (the "Writing to device"
-            # line is kept in the set so reconnects do not repeat it).
-            # Keep settings errors: an unreadable file must not be reported
-            # again on every write.
-            warned.intersection_update(
-                {w for w in warned if w == f"Writing to device: {device_path}"
-                 or w.startswith("Ignoring settings file")})
-
-            if debug and resp is not None:
-                for line in format_response(resp, prev_resp):
-                    print(line, flush=True)
-                prev_resp = resp
-
-            # Flush so `systemctl status` isn't block-buffered.
-            if state.log_due(digits, stale, time.monotonic(), debug):
-                if stale:
-                    what = source["path"] or (
-                        "no fan sensor found" if current == "fan"
-                        else "no CPU sensor found")
-                    print(f"Cannot read {what}; display blanked.",
-                          file=sys.stderr, flush=True)
-                else:
-                    print(state.shown_text(digits), flush=True)
-
-            _sleep_interruptible(interval)
+        return loop.run()
     finally:
         # Blank the display so a frozen value isn't mistaken for a live one.
         try:
-            os.write(fd, blank_packet(mode == "fan"))
+            os.write(fd, blank_packet(loop.mode == "fan"))
         except OSError:
             pass
         os.close(fd)
-
-    return "stop"
 
 
 def run_test(device_path):

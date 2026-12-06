@@ -14,6 +14,7 @@ reverse-engineered packet layout.
 import json
 import math
 import os
+import sys
 import threading
 import time
 
@@ -493,3 +494,155 @@ class SettingsWatcher:
             return None
         self.current = new
         return new
+
+
+_CORE_OPTS = ("mode", "cycle", "fahrenheit", "alarm")
+
+
+class DisplayLoop:
+    """The display loop shared by both platforms; all device, sensor and
+    clock access goes through `io` (read, resolve, write, reply, init_reply,
+    sleep, stopped, label, stale_text, io_errors).
+
+    `base` holds the options in print order: the keys of _CORE_OPTS plus
+    opaque extras that only `io.resolve` reads (a change in them looks the
+    fan up again). `sensor` and `fan` are dicts ("path", "name") mutated in
+    place; `fan` is None without a fan source. `warned` is a set of messages
+    already reported; `keep_msg` survives a successful write. `settings` is
+    an optional SettingsWatcher whose values override `base` live.
+    """
+
+    def __init__(self, io, sensor, fan, interval, debug, warned, base,
+                 keep_msg, settings=None):
+        self.io, self.sensor, self.fan = io, sensor, fan
+        self.interval, self.debug = interval, debug
+        self.warned, self.keep_msg, self.settings = warned, keep_msg, settings
+        self.base = base
+        self.opts = merge_settings(base, settings.current) if settings \
+            else dict(base)
+
+    @property
+    def mode(self):
+        return self.opts["mode"]
+
+    def _poll_settings(self, states):
+        try:
+            new = self.settings.poll()
+        except (OSError, ValueError) as exc:
+            warn_once(self.warned, f"Ignoring settings file: {exc}",
+                      sys.stderr)
+            return
+        if new is None:
+            return
+        # Valid again: report the next settings error anew.
+        self.warned.difference_update(
+            {w for w in self.warned if w.startswith("Ignoring settings file")})
+        old = self.opts
+        self.opts = opts = merge_settings(self.base, new)
+        refan = any(opts[k] != old[k] for k in self.base
+                    if k not in _CORE_OPTS)
+        states["cpu"].fahrenheit = opts["fahrenheit"]
+        states["cpu"].alarm = opts["alarm"]
+        print("Settings changed: " + " ".join(
+            f"{k}={opts[k]}" for k in self.base), flush=True)
+        if opts["mode"] in ("fan", "auto") and (
+                refan or self.fan is None or old["mode"] == "cpu"):
+            if self.fan is None:
+                self.fan = {"path": None, "name": None}
+            new_path, new_name = self.io.resolve(
+                "fan", self.fan, opts) or (None, None)
+            if new_path != self.fan["path"]:
+                self.fan["path"], self.fan["name"] = new_path, new_name
+                states["fan"] = DisplayState(self.interval, time.monotonic(),
+                                             "fan")
+                if new_path:
+                    print("Sensor changed, now reading: "
+                          + self.io.label(self.fan), flush=True)
+                else:
+                    print("No fan sensor found (see --list-hwmon).",
+                          file=sys.stderr, flush=True)
+
+    def _find_again(self, kind, source):
+        found = self.io.resolve(kind, source, self.opts)
+        if found and found[0] and found[0] != source["path"]:
+            source["path"], source["name"] = found
+            print("Sensor changed, now reading: " + self.io.label(source),
+                  flush=True)
+
+    def run(self):
+        """Run until the device is lost or a stop is requested; returns
+        "lost" or "stop"."""
+        io, fan, warned = self.io, self.fan, self.warned
+        start = time.monotonic()
+        states = {"cpu": DisplayState(self.interval, start, "cpu",
+                                      self.opts["fahrenheit"],
+                                      self.opts["alarm"]),
+                  "fan": DisplayState(self.interval, start, "fan")}
+        prev_resp = None
+        try:
+            # The reply is optional: the display works without the init.
+            do_init(io.write, io.init_reply, self.debug)
+        except io.io_errors as exc:
+            warn_once(warned, f"Device I/O failed ({exc}); will reconnect.")
+            return "lost"
+        while not io.stopped():
+            if self.settings is not None:
+                self._poll_settings(states)
+                fan = self.fan
+            temp, rpm = io.read(self.sensor, fan)
+            if temp is not None:
+                states["cpu"].reading(temp, time.monotonic())
+            if rpm is not None:
+                states["fan"].reading(rpm, time.monotonic())
+
+            # In auto, a dead fan keeps the display on cpu, but it is still
+            # looked for again so it can rejoin the cycle.
+            now = time.monotonic()
+            fan_stale = fan is not None and states["fan"].is_stale(now)
+            if (self.mode == "auto" and fan_stale
+                    and states["fan"].resolve_due(now)):
+                self._find_again("fan", fan)
+            current = pick_mode(self.mode, now, start, self.opts["cycle"],
+                                fan is not None and bool(fan["path"])
+                                and not fan_stale)
+            state = states[current]
+            source = fan if current == "fan" else self.sensor
+            stale = state.is_stale(time.monotonic())
+            if state.idle(stale):
+                # Never read yet and not stale: leave the display untouched.
+                io.sleep(self.interval)
+                continue
+            digits = state.digits(stale)
+            # If the source has been gone for a while (driver unloaded, hwmon
+            # renumbered) the display is blanked rather than frozen, and the
+            # source is looked for again, at most once per reconnect delay.
+            if stale and state.resolve_due(time.monotonic()):
+                self._find_again(current, source)
+            try:
+                io.write(state.packet(stale))
+                resp = io.reply()
+            except io.io_errors as exc:
+                warn_once(warned, f"Device I/O failed ({exc}); will reconnect.")
+                return "lost"
+            # A successful write re-arms warnings. Keep the "Writing to
+            # device" line so reconnects do not repeat it, and settings
+            # errors: an unreadable file must not be reported on every write.
+            warned.intersection_update(
+                {w for w in warned if w == self.keep_msg
+                 or w.startswith("Ignoring settings file")})
+
+            if self.debug and resp is not None:
+                for line in format_response(resp, prev_resp):
+                    print(line, flush=True)
+                prev_resp = resp
+
+            # Flush so `systemctl status` isn't block-buffered.
+            if state.log_due(digits, stale, time.monotonic(), self.debug):
+                if stale:
+                    print(io.stale_text(current, source), file=sys.stderr,
+                          flush=True)
+                else:
+                    print(state.shown_text(digits), flush=True)
+
+            io.sleep(self.interval)
+        return "stop"

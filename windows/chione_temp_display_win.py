@@ -88,6 +88,7 @@ try:
         RECONNECT_DELAY_SECONDS,
         STALE_AFTER_SECONDS,
         UPDATE_INTERVAL_SECONDS,
+        DisplayLoop,
         DisplayState,
         __version__,
         add_display_args,
@@ -339,6 +340,73 @@ def open_display(warned=None):
     return device
 
 
+class _WinIO:
+    """Device and sensor access for DisplayLoop on Windows."""
+    io_errors = (OSError, ValueError)
+
+    def __init__(self, device, url, wanted, fan_wanted):
+        self.device, self.url = device, url
+        self.wanted, self.fan_wanted = wanted, fan_wanted
+
+    def read(self, sensor, fan):
+        temp = rpm = None
+        try:
+            # One fetch per cycle, shared by the cpu and fan readings.
+            tree = fetch_lhm_tree(self.url)
+            temp = read_sensor(self.url, sensor["path"], sensor["name"], tree)
+            if fan is not None and fan["path"]:
+                rpm = read_fan(self.url, fan["path"], fan["name"], tree)
+        except (urllib.error.URLError, OSError, ValueError,
+                http.client.HTTPException):
+            # LibreHardwareMonitor restarted or is briefly unreachable:
+            # keep showing the last good value rather than dying.
+            pass
+        return temp, rpm
+
+    def resolve(self, kind, source, opts):
+        # After an LHM restart the sensor may be renamed or reordered.
+        try:
+            tree = fetch_lhm_tree(self.url)
+            if kind == "fan":
+                return pick_fan_sensor(list(walk_fan_sensors(tree)),
+                                       self.fan_wanted)
+            found = pick_cpu_sensor(list(walk_temperature_sensors(tree)),
+                                    self.wanted)
+            # Without --sensor, a CPU sensor must not be replaced by the
+            # non-CPU fallback (it would stick to it).
+            if (found and not self.wanted and _is_cpu_path(source["path"])
+                    and not _is_cpu_path(found[0])):
+                return None
+            return found
+        except (urllib.error.URLError, OSError, ValueError,
+                http.client.HTTPException):
+            return None
+
+    def write(self, packet):
+        write_report(self.device, packet)
+
+    def reply(self):
+        return bytes(self.device.read(64) or b"") or None
+
+    def init_reply(self):
+        return bytes(self.device.read(64, 500) or b"") or None
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def stopped(self):
+        return False
+
+    def label(self, source):
+        return f"{source['name']} [{' / '.join(source['path'][:-1])}]"
+
+    def stale_text(self, kind, source):
+        if source["name"] is None:
+            return "Cannot read: no fan sensor found; display blanked."
+        return (f"Cannot read '{source['name']}' from {self.url}; display "
+                "blanked.")
+
+
 def run(device, url, sensor, wanted, interval, debug, warned=None,
         mode="cpu", fahrenheit=False, alarm=None, cycle=5.0, fan=None,
         fan_wanted=None):
@@ -352,116 +420,10 @@ def run(device, url, sensor, wanted, interval, debug, warned=None,
     """
     if warned is None:
         warned = set()
-    start = time.monotonic()
-    states = {"cpu": DisplayState(interval, start, "cpu", fahrenheit, alarm),
-              "fan": DisplayState(interval, start, "fan")}
-    prev_resp = None
-
-    try:
-        # The reply is optional: the display works without the init.
-        do_init(lambda pkt: write_report(device, pkt),
-                lambda: bytes(device.read(64, 500) or b""), debug)
-    except (OSError, ValueError) as exc:
-        warn_once(warned, f"Device I/O failed ({exc}); will reconnect.")
-        return "lost"
-
-    while True:
-        try:
-            # One fetch per cycle, shared by the cpu and fan readings.
-            tree = fetch_lhm_tree(url)
-            states["cpu"].reading(
-                read_sensor(url, sensor["path"], sensor["name"], tree),
-                time.monotonic())
-            if fan is not None and fan["path"]:
-                states["fan"].reading(
-                    read_fan(url, fan["path"], fan["name"], tree),
-                    time.monotonic())
-        except (urllib.error.URLError, OSError, ValueError,
-                http.client.HTTPException):
-            # LibreHardwareMonitor restarted or is briefly unreachable:
-            # keep showing the last good value rather than dying.
-            pass
-
-        # In auto, a dead fan keeps the display on cpu, but it is still
-        # looked for again so it can rejoin the cycle.
-        now = time.monotonic()
-        fan_stale = fan is not None and states["fan"].is_stale(now)
-        if (mode == "auto" and fan_stale
-                and states["fan"].resolve_due(now)):
-            try:
-                found = pick_fan_sensor(
-                    list(walk_fan_sensors(fetch_lhm_tree(url))), fan_wanted)
-            except (urllib.error.URLError, OSError, ValueError,
-                    http.client.HTTPException):
-                found = None
-            if found and found != (fan["path"], fan["name"]):
-                fan["path"], fan["name"] = found
-                print(f"Sensor changed, now reading: {fan['name']} "
-                      f"[{' / '.join(fan['path'][:-1])}]", flush=True)
-        current = pick_mode(mode, now, start, cycle,
-                            fan is not None and bool(fan["path"])
-                            and not fan_stale)
-        state = states[current]
-        source = fan if current == "fan" else sensor
-        stale = state.is_stale(time.monotonic())
-        if state.idle(stale):
-            time.sleep(interval)
-            continue
-
-        digits = state.digits(stale)
-        # If LibreHardwareMonitor has been gone for a while (or the sensor
-        # vanished) the display is blanked, not frozen. After an LHM restart
-        # the sensor may be renamed or reordered, so look for it again (at
-        # most once per reconnect delay).
-        if stale and state.resolve_due(time.monotonic()):
-            try:
-                if current == "fan":
-                    found = pick_fan_sensor(
-                        list(walk_fan_sensors(fetch_lhm_tree(url))),
-                        fan_wanted)
-                else:
-                    sensors = list(walk_temperature_sensors(
-                        fetch_lhm_tree(url)))
-                    found = pick_cpu_sensor(sensors, wanted)
-                    # Without --sensor, a CPU sensor must not be replaced by
-                    # the non-CPU fallback (it would stick to it).
-                    if (found and not wanted and _is_cpu_path(sensor["path"])
-                            and not _is_cpu_path(found[0])):
-                        found = None
-            except (urllib.error.URLError, OSError, ValueError,
-                    http.client.HTTPException):
-                found = None
-            if found and found != (source["path"], source["name"]):
-                source["path"], source["name"] = found
-                print(f"Sensor changed, now reading: {source['name']} "
-                      f"[{' / '.join(source['path'][:-1])}]", flush=True)
-        try:
-            write_report(device, state.packet(stale))
-            resp = device.read(64)
-        except (OSError, ValueError) as exc:
-            warn_once(warned, f"Device I/O failed ({exc}); will reconnect.")
-            return "lost"
-        # A successful write re-arms warnings (WRITING_MSG is kept so
-        # reconnects do not repeat it).
-        warned.intersection_update({WRITING_MSG})
-
-        if debug and resp:
-            resp = bytes(resp)
-            for line in format_response(resp, prev_resp):
-                print(line, flush=True)
-            prev_resp = resp
-
-        if state.log_due(digits, stale, time.monotonic(), debug):
-            if stale and source["name"] is None:
-                print("Cannot read: no fan sensor found; display blanked.",
-                      file=sys.stderr, flush=True)
-            elif stale:
-                print(f"Cannot read '{source['name']}' from {url}; display "
-                      "blanked.", file=sys.stderr, flush=True)
-            else:
-                print(state.shown_text(digits), flush=True)
-
-        time.sleep(interval)
+    base = {"mode": mode, "cycle": cycle, "fahrenheit": fahrenheit,
+            "alarm": alarm}
+    return DisplayLoop(_WinIO(device, url, wanted, fan_wanted), sensor, fan,
+                       interval, debug, warned, base, WRITING_MSG).run()
 
 
 def run_test():

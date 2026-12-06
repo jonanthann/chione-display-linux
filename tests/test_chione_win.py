@@ -106,6 +106,23 @@ class TestWinRun(unittest.TestCase):
         self.run_with(s, [(self.BOARD, "System", 40.0)], wanted="System")
         self.assertEqual(s["path"], self.BOARD)
 
+    def test_value_error_on_write_returns_lost(self):
+        calls = []
+        def write(d, pkt):
+            calls.append(pkt)
+            if len(calls) > 1:
+                raise ValueError("closed")
+        warned = set()
+        with mock.patch.object(w, "write_report", write), \
+             mock.patch.object(w, "walk_temperature_sensors",
+                               lambda tree: iter([])), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = w.run(self.dev, "u", {"path": self.CPU, "name": "x"},
+                           None, 0.5, False, warned)
+        self.assertEqual(result, "lost")
+        self.assertEqual(warned,
+                         {"Device I/O failed (closed); will reconnect."})
+
 
 if __name__ == "__main__":
     unittest.main()
