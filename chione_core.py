@@ -330,7 +330,7 @@ class DisplayState:
                 f"{text[:-1]}.{text[-1]}{unit}")
 
 
-# Live settings file, written by a GUI and watched by the service.
+# Live settings file, edited by hand and watched by the service.
 SETTINGS_MODES = ("cpu", "fan", "auto")
 SETTINGS_POLL_SECONDS = 1.0
 

@@ -30,11 +30,9 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" dist/*.deb \
             --title "Chione Display $version" \
-            --notes "Unofficial Linux driver and GNOME app for the Gamdias Chione E4 display. ZEUS CAST and Windows are not needed.
+            --notes "Unofficial Linux driver for the Gamdias Chione E4 display. ZEUS CAST and Windows are not needed.
 
           Install:
 
               sudo apt install ./chione-display_${version}_all.deb
-              systemctl --user enable --now chione-temp
-
-          Then open \"Chione Display\" from the app menu to change the settings."
+              systemctl --user enable --now chione-temp"

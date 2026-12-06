@@ -7,7 +7,6 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${CHIONE_DIST:-$REPO_DIR/dist}"
-GUI_ID="io.github.jonanthann.ChioneDisplay"
 PKG="chione-display"
 SHARE="usr/share/$PKG"
 
@@ -34,13 +33,11 @@ trap 'rm -rf "$WORK"' EXIT
 ROOT="$WORK/$PKG"
 
 mkdir -p "$ROOT/DEBIAN" "$ROOT/$SHARE" "$ROOT/usr/bin" \
-    "$ROOT/usr/share/applications" \
-    "$ROOT/usr/share/icons/hicolor/scalable/apps" \
     "$ROOT/usr/lib/udev/rules.d" "$ROOT/usr/lib/systemd/user" \
     "$ROOT/usr/share/doc/$PKG"
 
 # Application files
-for f in chione_core.py chione_temp_display.py chione_gui.py chione_web.py; do
+for f in chione_core.py chione_temp_display.py; do
     if head -c 2 "$REPO_DIR/$f" | grep -q '^#!'; then
         install -m 0755 "$REPO_DIR/$f" "$ROOT/$SHARE/$f"
     else
@@ -54,28 +51,7 @@ write_wrapper() {
     chmod 0755 "$ROOT/usr/bin/$1"
 }
 write_wrapper chione-display chione_temp_display.py
-write_wrapper chione-display-gui chione_gui.py
-write_wrapper chione-web chione_web.py
 
-# Desktop entry (same as install.sh gui, except Exec)
-cat > "$ROOT/usr/share/applications/$GUI_ID.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=Chione Display
-Comment=Control the Chione cooler display
-Exec=chione-display-gui
-Icon=$GUI_ID
-Terminal=false
-Categories=Settings;HardwareSettings;
-StartupNotify=true
-DESKTOP
-chmod 0644 "$ROOT/usr/share/applications/$GUI_ID.desktop"
-if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "$ROOT/usr/share/applications/$GUI_ID.desktop"
-fi
-
-install -m 0644 "$REPO_DIR/data/$GUI_ID.svg" \
-    "$ROOT/usr/share/icons/hicolor/scalable/apps/$GUI_ID.svg"
 install -m 0644 "$REPO_DIR/udev/70-chione.rules" "$ROOT/usr/lib/udev/rules.d/70-chione.rules"
 
 # User unit: same as the repo's, with the packaged paths
@@ -157,16 +133,15 @@ Version: $VERSION
 Architecture: all
 Maintainer: jonanthann <163675706+jonanthann@users.noreply.github.com>
 Depends: python3 (>= 3.9)
-Recommends: python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
 Section: utils
 Priority: optional
 Homepage: https://github.com/jonanthann/chione-display-linux
 Installed-Size: $SIZE
-Description: Driver and app for the Gamdias Chione E4 display (unofficial)
+Description: Driver for the Gamdias Chione E4 display (unofficial)
  Shows the real CPU temperature, or fan speed, on the digital display of
  the Gamdias Chione E4 cooler, without the Windows-only ZEUS CAST software.
- Includes a command line driver, a systemd user service, a udev rule that
- grants the logged-in user access to the device, and a GNOME settings app.
+ Includes a command line driver, a systemd user service and a udev rule that
+ grants the logged-in user access to the device.
  .
  This is an unofficial project, not affiliated with Gamdias.
 CONTROL
