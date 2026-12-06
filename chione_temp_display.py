@@ -170,17 +170,6 @@ HWMON_TEMP_FILE = "temp1_input"
 # header of the motherboard). Name one with --fan-hwmon to use it anyway.
 GPU_HWMON_DRIVERS = ("amdgpu", "nouveau", "radeon", "i915", "xe", "nvidia")
 
-# Exit code for permanent misconfiguration (no matching hwmon sensor). A
-# missing device permission is retried instead, since at boot it is usually
-# transient (see main). The systemd unit uses RestartPreventExitStatus=2 to stop
-# retrying a hopeless start instead of looping forever.
-EXIT_CONFIG_ERROR = 2
-
-# How long to wait at startup for the sensor to appear (e.g. coretemp loaded
-# late) before giving up, and how often to check meanwhile.
-SENSOR_WAIT_SECONDS = 60.0
-SENSOR_POLL_SECONDS = 2.0
-
 # ---------------------------------------------------------------------------
 
 # Set by SIGINT/SIGTERM handlers; checked by the loops for a clean shutdown.
@@ -399,7 +388,8 @@ def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
     Returns "stop" on a clean shutdown request, or "lost" if the device
     disappeared (so the caller can wait and reconnect). Blanks the display on
     the way out either way. `sensor` and `fan` are mutable dicts ("path",
-    "name") so a source re-resolved here survives reconnects; `fan` is None
+    "name") so a source re-resolved here survives reconnects; `sensor` may
+    have path None (not found yet, looked for again); `fan` is None
     when there is no fan source (mode fan then needs a dict with path None,
     which is looked for again). `warned` is a set of error messages already
     reported; it is cleared after a successful write. `settings` is an
@@ -474,13 +464,15 @@ def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
                                 print("No fan sensor found (see "
                                       "--list-hwmon).", file=sys.stderr,
                                       flush=True)
-            try:
-                states["cpu"].reading(read_temp_celsius(sensor["path"]),
-                                      time.monotonic())
-            except (OSError, ValueError):
-                # Transient sensor hiccup: reuse the last good reading rather
-                # than crashing. With none yet, show nothing until stale.
-                pass
+            if sensor["path"]:
+                try:
+                    states["cpu"].reading(read_temp_celsius(sensor["path"]),
+                                          time.monotonic())
+                except (OSError, ValueError):
+                    # Transient sensor hiccup: reuse the last good reading
+                    # rather than crashing. With none yet, show nothing until
+                    # stale.
+                    pass
             if fan is not None and fan["path"]:
                 try:
                     states["fan"].reading(read_fan_rpm(fan["path"]),
@@ -546,7 +538,9 @@ def run(device_path, sensor, hwmon, temp_file, interval, debug, warned=None,
             # Flush so `systemctl status` isn't block-buffered.
             if state.log_due(digits, stale, time.monotonic(), debug):
                 if stale:
-                    what = source["path"] or "no fan sensor found"
+                    what = source["path"] or (
+                        "no fan sensor found" if current == "fan"
+                        else "no CPU sensor found")
                     print(f"Cannot read {what}; display blanked.",
                           file=sys.stderr, flush=True)
                 else:
@@ -649,19 +643,8 @@ def main(argv=None):
 
     temp_path, hwmon_name = resolve_hwmon_temp_path(args.hwmon, args.temp_file)
     if not temp_path:
-        # The driver may simply load late at boot: wait before giving up.
-        print(f"Waiting up to {SENSOR_WAIT_SECONDS:.0f}s for a CPU hwmon "
-              "sensor...", flush=True)
-        deadline = time.monotonic() + SENSOR_WAIT_SECONDS
-        while not _stop and time.monotonic() < deadline:
-            _sleep_interruptible(SENSOR_POLL_SECONDS)
-            temp_path, hwmon_name = resolve_hwmon_temp_path(
-                args.hwmon, args.temp_file)
-            if temp_path:
-                break
-    if _stop:
-        return 0
-    if not temp_path:
+        # The driver may simply load late at boot: keep running with no
+        # sensor, which run() looks for again.
         tried = args.hwmon or ", ".join(HWMON_CANDIDATES)
         print(f"Could not find a CPU hwmon sensor exposing "
               f"'{args.temp_file}' (tried: {tried}).", file=sys.stderr)
@@ -670,9 +653,11 @@ def main(argv=None):
         print("Pass the driver name you want with --hwmon NAME. If the list "
               "is empty or has no CPU entry, the driver may not be loaded: "
               "try 'sudo modprobe coretemp' (Intel) or 'sudo modprobe "
-              "k10temp' (AMD).", file=sys.stderr)
-        return EXIT_CONFIG_ERROR
-    print(f"Reading temperature from: {temp_path} ({hwmon_name})", flush=True)
+              "k10temp' (AMD). Waiting for it; the display stays blank until "
+              "it appears.", file=sys.stderr, flush=True)
+    else:
+        print(f"Reading temperature from: {temp_path} ({hwmon_name})",
+              flush=True)
     print("Ctrl+C to stop.", flush=True)
 
     sensor = {"path": temp_path, "name": hwmon_name}

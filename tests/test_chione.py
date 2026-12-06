@@ -338,21 +338,35 @@ class TestStartupWait(RunBase):
              mock.patch.object(m, "run", lambda *a: "stop"):
             return m.main(list(extra) + ["--device", self.dev])
 
-    def test_exit_2_after_60s(self):
+    def test_no_sensor_runs_with_path_none_without_waiting(self):
         self.mk(1, "nvme")
-        self.assertEqual(self.main(), m.EXIT_CONFIG_ERROR)
-        self.assertEqual(m.EXIT_CONFIG_ERROR, 2)
-        self.assertAlmostEqual(sum(self.sleeps), 60.0, delta=m.SENSOR_POLL_SECONDS)
-        self.assertGreaterEqual(sum(self.sleeps), 60.0)
+        calls = []
+        err = io.StringIO()
+        with mock.patch.object(m.signal, "signal"), \
+             mock.patch.object(m, "run", lambda *a: calls.append(a) or "stop"), \
+             contextlib.redirect_stderr(err):
+            rc = m.main(["--device", self.dev])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], {"path": None, "name": None})
+        self.assertEqual(err.getvalue().count("Waiting for it"), 1)
 
     def test_sensor_appears_midway(self):
+        p = os.path.join(self.root, "hwmon2", "temp1_input")
+        sensor = {"path": None, "name": None}
         def cb():
-            if self.clock.t >= 1010 and not glob_has():
-                self.mk(2, "k10temp")
-        glob_has = lambda: bool(m.find_hwmon_temp_path("k10temp", "temp1_input"))
+            if self.clock.t >= 1010 and not os.path.exists(p):
+                self.mk(2, "k10temp", "45000")
+            if self.clock.t >= 1020:
+                m._stop = True
         self.on_sleep = cb
-        self.assertEqual(self.main(), 0)
-        self.assertLess(sum(self.sleeps), 20)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.run(self.dev, sensor, None, "temp1_input", 1.0, False)
+        self.assertEqual(sensor["path"], p)
+        self.assertIn("Sensor changed, now reading", out.getvalue())
+        self.assertIn((4, 5, 0), self.shown())
 
     def test_sensor_present_no_wait(self):
         self.mk(1, "k10temp")
@@ -364,15 +378,57 @@ class TestStartupWait(RunBase):
         self.on_sleep = cb
         self.assertEqual(self.main(), 0)
 
-    def test_pinned_hwmon_missing_exit_2(self):
+    def test_pinned_hwmon_missing_names_driver_once(self):
         self.mk(1, "k10temp")
-        self.assertEqual(self.main("--hwmon", "coretemp"), 2)
+        calls = []
+        err = io.StringIO()
+        with mock.patch.object(m.signal, "signal"), \
+             mock.patch.object(m, "run", lambda *a: calls.append(a) or "stop"), \
+             contextlib.redirect_stderr(err):
+            rc = m.main(["--hwmon", "coretemp", "--device", self.dev])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(calls[0][1]["path"], None)
+        self.assertEqual(err.getvalue().count("'temp1_input' (tried: coretemp)"), 1)
 
-    def test_wait_uses_constants(self):
-        self.mk(1, "nvme")
-        with mock.patch.object(m, "SENSOR_WAIT_SECONDS", 6.0):
-            self.assertEqual(self.main(), 2)
-        self.assertLessEqual(sum(self.sleeps), 6.0 + m.SENSOR_POLL_SECONDS)
+    def test_invalid_argument_still_exits_2(self):
+        with contextlib.redirect_stderr(io.StringIO()), \
+             self.assertRaises(SystemExit) as cm:
+            m.main(["--bogus"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_run_no_sensor_blank_after_stale_no_typeerror(self):
+        sensor = {"path": None, "name": None}
+        self.stop_after(12)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            m.run(self.dev, sensor, None, "temp1_input", 1.0, False)
+        s = self.shown()
+        self.assertEqual(s[0], (BLANK,) * 3)
+        self.assertEqual(len(s), len([x for x in s if x == (BLANK,) * 3]))
+        self.assertEqual(
+            err.getvalue().count("Cannot read no CPU sensor found; display blanked."), 1)
+
+    def test_run_no_sensor_nothing_written_before_stale(self):
+        sensor = {"path": None, "name": None}
+        self.stop_after(4)
+        m.run(self.dev, sensor, None, "temp1_input", 1.0, False)
+        # only the exit blank
+        self.assertEqual(self.shown(), [(BLANK,) * 3])
+
+    def test_run_fan_mode_without_cpu_shows_rpm(self):
+        d = os.path.join(self.root, "hwmon3")
+        os.makedirs(d)
+        with open(os.path.join(d, "name"), "w") as f:
+            f.write("nct6775\n")
+        with open(os.path.join(d, "fan1_input"), "w") as f:
+            f.write("1200\n")
+        sensor = {"path": None, "name": None}
+        fan = {"path": os.path.join(d, "fan1_input"), "name": "nct6775"}
+        self.stop_after(3)
+        m.run(self.dev, sensor, None, "temp1_input", 1.0, False,
+              mode="fan", fan=fan)
+        self.assertEqual(self.shown()[0], (2, 0, 0))
 
 
 class TestLogThrottle(RunBase):

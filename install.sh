@@ -316,8 +316,8 @@ ExecStart="$py_u" "$script_x" \$CHIONE_ARGS
 WorkingDirectory=$repo_u
 Restart=on-failure
 RestartSec=5
-# Stop retrying on permanent misconfiguration (exit code 2): bad arguments, or
-# no matching hwmon sensor after the ~60s startup wait. (A missing device permission is retried, not fatal.)
+# Stop retrying on bad arguments (exit code 2). A missing sensor or device
+# permission is not fatal: the script keeps waiting for it.
 RestartPreventExitStatus=2
 
 [Install]
@@ -338,7 +338,7 @@ EOF
            warn "will skip starting until it is mounted. Moving the repo under"
            warn "\$HOME and re-running './install.sh service' avoids that." ;;
     esac
-    # The script waits up to 60s for a CPU sensor and then exits with 2, so
+    # The script keeps waiting for a CPU sensor with the display blank, so
     # "started" after a short sleep would be misleading: check beforehand.
     # A --hwmon in the saved args replaces the default lookup: check that
     # driver instead (first column of --list-hwmon).
@@ -372,7 +372,7 @@ EOF
         else
             warn "no default CPU sensor found (k10temp / coretemp / zenpower)."
         fi
-        warn "The service will wait ~60s for one and then exit with an error."
+        warn "The service will keep waiting for one, with the display blank."
         warn "Intel: sudo modprobe coretemp   |   AMD: sudo modprobe k10temp"
         warn "or pick a driver listed by '$SCRIPT --list-hwmon' with"
         warn "'./install.sh service -- --hwmon NAME' (or edit $CONF_DST)."
